@@ -51,6 +51,8 @@
 #include <ql/termstructures/volatility/equityfx/blackvariancecurve.hpp>
 #include <ql/termstructures/volatility/equityfx/blackvariancesurface.hpp>
 #include <ql/utilities/dataformatters.hpp>
+#include <ql/quotes/derivedquote.hpp>
+#include <limits>
 
 using namespace QuantLib;
 using namespace boost::unit_test_framework;
@@ -2719,6 +2721,219 @@ BOOST_AUTO_TEST_CASE(testVannaVolgaSimpleBarrierValues) {
                               value.volAtm, value.vol25Call, value.v, expected, calculated, error,
                               value.tol);
         }
+    }
+}
+
+
+BOOST_AUTO_TEST_CASE(testAnalyticKnockInDelta) {
+    BOOST_TEST_MESSAGE("Testing analytic knock-in numerical deltas and FD refinement...");
+    const Date today(8, October, 2014);
+    Settings::instance().evaluationDate() = today;
+    auto spot = ext::make_shared<SimpleQuote>(100.0);
+    auto process = ext::make_shared<BlackScholesMertonProcess>(
+        Handle<Quote>(spot), Handle<YieldTermStructure>(flatRate(today, 0.0, Actual360())),
+        Handle<YieldTermStructure>(flatRate(today, 0.01, Actual360())),
+        Handle<BlackVolTermStructure>(flatVol(today, 0.20, Actual360())));
+    auto analytic = ext::make_shared<AnalyticBarrierEngine>(process);
+    auto exercise = ext::make_shared<EuropeanExercise>(Date(8, January, 2015));
+    for (auto type : {Barrier::UpIn, Barrier::DownIn}) {
+        for (auto callput : {Option::Call, Option::Put}) {
+            for (Real rebate : {0.0, 30.0}) {
+                BOOST_TEST_CONTEXT(type << " " << callput << " rebate=" << rebate) {
+                    BarrierOption option(type, type == Barrier::UpIn ? 120.0 : 80.0,
+                        rebate, ext::make_shared<PlainVanillaPayoff>(callput, 100.0), exercise);
+                    option.setPricingEngine(analytic);
+                    Real npv = option.NPV();
+                    // Keep the remaining base cases running after each missing delta.
+                    Real delta = Null<Real>();
+                    BOOST_CHECK_NO_THROW(delta = option.delta());
+                    Real previous = 0.0, reference = 0.0;
+                    for (Real h : {0.1, 0.01, 0.001, 0.0001}) {
+                        spot->setValue(100.0 + h);
+                        Real plus = option.NPV();
+                        spot->setValue(100.0 - h);
+                        Real minus = option.NPV();
+                        spot->setValue(100.0);
+                        reference = (plus - minus)/(2*h);
+                        if (h == 0.0001)
+                            QL_CHECK_SMALL(reference - previous, 1e-7);
+                        previous = reference;
+                    }
+                    if (delta != Null<Real>()) {
+                        BOOST_CHECK(std::isfinite(delta));
+                        QL_CHECK_SMALL(delta - reference, 2e-7);
+                    }
+                    QL_CHECK_SMALL(option.NPV() - npv, 1e-12);
+                    if (type == Barrier::UpIn && callput == Option::Call && rebate == 30.0) {
+                        QL_CHECK_SMALL(npv - 29.24999528163375, 1e-10);
+                        QL_CHECK_SMALL(reference - (-0.1478185476955218), 1e-9);
+                    }
+                    // FD is an independent PDE discretization. Its approximately
+                    // first-order boundary convergence determines these tolerances.
+                    Real previousFd = 0.0;
+                    for (Size grid : {200, 400, 800}) {
+                        option.setPricingEngine(ext::make_shared<FdBlackScholesBarrierEngine>(
+                            process, grid, 2*grid, 2));
+                        Real fd = option.delta();
+                        BOOST_TEST_MESSAGE(type << " " << callput << " rebate=" << rebate
+                            << " grid=" << grid << " bump=" << reference << " FD=" << fd);
+                        if (grid == 800) {
+                            Real tolerance = 1e-3;
+                            if (rebate == 0.0 && type == Barrier::UpIn && callput == Option::Put)
+                                tolerance = 2e-6;
+                            if (rebate == 0.0 && type == Barrier::DownIn && callput == Option::Call)
+                                tolerance = 3e-6;
+                            QL_CHECK_SMALL(fd - reference, tolerance);
+                            BOOST_CHECK_LT(std::fabs(fd-reference), std::fabs(previousFd-reference));
+                            QL_CHECK_SMALL(option.NPV() - npv, 6e-3);
+                        }
+                        previousFd = fd;
+                    }
+                }
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(testAnalyticKnockInDeltaBoundaries) {
+    BOOST_TEST_MESSAGE("Testing knock-in delta boundary stencils and positive scaled spots...");
+    const Date today(8, October, 2014);
+    Settings::instance().evaluationDate() = today;
+    auto spot = ext::make_shared<SimpleQuote>(100.0);
+    auto process = ext::make_shared<BlackScholesMertonProcess>(
+        Handle<Quote>(spot), Handle<YieldTermStructure>(flatRate(today, 0.0, Actual360())),
+        Handle<YieldTermStructure>(flatRate(today, 0.01, Actual360())),
+        Handle<BlackVolTermStructure>(flatVol(today, 0.20, Actual360())));
+    auto analytic = ext::make_shared<AnalyticBarrierEngine>(process);
+    auto exercise = ext::make_shared<EuropeanExercise>(Date(8, January, 2015));
+    for (auto type : {Barrier::UpIn, Barrier::DownIn}) {
+        Real sign = type == Barrier::UpIn ? -1.0 : 1.0;
+        for (auto callput : {Option::Call, Option::Put}) {
+            for (Real distance : {0.0, 0.001, 20.0}) {
+                Real normalDelta = 0.0;
+                for (Real scale : {1.0, 1e-10}) {
+                    Real s = (100.0 + sign*distance)*scale;
+                    spot->setValue(s);
+                    BarrierOption option(type, 100.0*scale, 3.0*scale,
+                        ext::make_shared<PlainVanillaPayoff>(callput, 100.0*scale), exercise);
+                    option.setPricingEngine(analytic);
+                    Real npv = option.NPV();
+                    Real delta = option.delta();
+                    Real h = 0.0001*scale;
+                    BOOST_CHECK_GT(s + sign*2*h, 0.0);
+                    spot->setValue(s + sign*h);
+                    Real p1 = option.NPV();
+                    spot->setValue(s + sign*2*h);
+                    Real p2 = option.NPV();
+                    spot->setValue(s);
+                    Real reference = sign*(3*(p1-npv) - (p2-p1))/(2*h);
+                    QL_CHECK_SMALL(delta-reference, 2e-7);
+                    if (scale == 1.0) {
+                        normalDelta = delta;
+                        if (distance == 0.001) {
+                            option.setPricingEngine(
+                                ext::make_shared<FdBlackScholesBarrierEngine>(process, 800, 1600, 2));
+                            QL_CHECK_SMALL(option.delta()-delta, 3e-4);
+                        }
+                    } else {
+                        QL_CHECK_SMALL(delta-normalDelta, 1e-7);
+                    }
+                }
+            }
+        }
+        spot->setValue(100.0-sign*0.001);
+        BarrierOption breached(type, 100.0, 0.0,
+            ext::make_shared<PlainVanillaPayoff>(Option::Call, 100.0), exercise);
+        breached.setPricingEngine(analytic);
+        BOOST_CHECK_THROW(breached.NPV(), Error);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(testAnalyticKnockInDeltaState) {
+    BOOST_TEST_MESSAGE("Testing knock-in delta with read-only quotes and shared caller state...");
+    const Date today(8, October, 2014);
+    Settings::instance().evaluationDate() = today;
+    auto spot = ext::make_shared<SimpleQuote>(100.0);
+    auto identity = [](Real x) -> Real { return x; };
+    auto readOnly = ext::make_shared<DerivedQuote<decltype(identity)>>(Handle<Quote>(spot), identity);
+    auto rate = ext::make_shared<SimpleQuote>(0.01);
+    auto vol = ext::make_shared<SimpleQuote>(0.2);
+    auto process = ext::make_shared<BlackScholesMertonProcess>(
+        Handle<Quote>(readOnly), Handle<YieldTermStructure>(flatRate(today, 0.03, Actual360())),
+        Handle<YieldTermStructure>(flatRate(today, rate, Actual360())),
+        Handle<BlackVolTermStructure>(flatVol(today, vol, Actual360())));
+    UpdateCounter counter;
+    counter.registerWith(process);
+    auto analytic = ext::make_shared<AnalyticBarrierEngine>(process);
+    for (auto type : {Barrier::UpIn, Barrier::DownIn}) {
+        for (auto callput : {Option::Call, Option::Put}) {
+            for (Real strike : {70.0, 80.0, 100.0, 120.0, 130.0}) {
+                for (Integer days : {92, 365}) {
+                    auto payoff = ext::make_shared<PlainVanillaPayoff>(callput, strike);
+                    auto exercise = ext::make_shared<EuropeanExercise>(today + days);
+                    BarrierOption option(type, type == Barrier::UpIn ? 120.0 : 80.0,
+                                         3.0, payoff, exercise);
+                    option.setPricingEngine(analytic);
+                    EuropeanOption sibling(payoff, exercise);
+                    sibling.setPricingEngine(ext::make_shared<AnalyticEuropeanEngine>(process));
+                    Real siblingNpv = sibling.NPV();
+                    Size updates = counter.counter();
+                    // Delta-first, then forced and cached price retrieval.
+                    Real delta = option.delta();
+                    Real npv = option.NPV();
+                    option.recalculate();
+                    QL_CHECK_SMALL(option.NPV()-npv, 1e-12);
+                    QL_CHECK_SMALL(option.delta()-delta, 1e-12);
+                    BOOST_CHECK_EQUAL(counter.counter(), updates);
+                    BOOST_CHECK_EQUAL(spot->value(), 100.0);
+                    BOOST_CHECK(process->stateVariable().currentLink() == readOnly);
+                    BOOST_CHECK(Settings::instance().evaluationDate() == today);
+                    QL_CHECK_SMALL(sibling.NPV()-siblingNpv, 1e-12);
+                    // A finer external bump also covers all strike formula branches.
+                    spot->setValue(100.001);
+                    Real plus = option.NPV();
+                    spot->setValue(99.999);
+                    Real minus = option.NPV();
+                    spot->setValue(100.0);
+                    QL_CHECK_SMALL(delta-(plus-minus)/0.002, 2e-7);
+                    BOOST_CHECK_GT(counter.counter(), updates);
+                    for (auto quote : {rate, vol}) {
+                        Real old = quote->value();
+                        quote->setValue(old + 0.01);
+                        BOOST_CHECK_NE(option.NPV(), npv);
+                        BOOST_CHECK_NE(option.delta(), delta);
+                        quote->setValue(old);
+                        QL_CHECK_SMALL(option.NPV()-npv, 1e-12);
+                    }
+                }
+            }
+        }
+    }
+    // Smooth deterministic paths: one always hits, the other never hits.
+    vol->setValue(0.0);
+    rate->setValue(0.0);
+    for (auto type : {Barrier::UpIn, Barrier::DownIn}) {
+        BarrierOption option(type, type == Barrier::UpIn ? 120.0 : 99.0, 3.0,
+            ext::make_shared<PlainVanillaPayoff>(Option::Call, 70.0),
+            ext::make_shared<EuropeanExercise>(today + 365));
+        option.setPricingEngine(analytic);
+        Real expected = type == Barrier::UpIn ? 0.0 : std::exp(-0.03*365/360);
+        QL_CHECK_SMALL(option.delta()-expected, 1e-10);
+    }
+    spot->setValue(std::numeric_limits<Real>::denorm_min());
+    BarrierOption unbumpable(Barrier::UpIn, 120.0, 3.0,
+        ext::make_shared<PlainVanillaPayoff>(Option::Call, 100.0),
+        ext::make_shared<EuropeanExercise>(today + 92));
+    unbumpable.setPricingEngine(analytic);
+    QL_CHECK_SMALL(unbumpable.NPV()-3.0, 1e-12);
+    BOOST_CHECK_THROW(unbumpable.delta(), Error);
+    for (Real invalid : {0.0, -1.0}) {
+        spot->setValue(invalid);
+        BarrierOption option(Barrier::UpIn, 120.0, 0.0,
+            ext::make_shared<PlainVanillaPayoff>(Option::Call, 100.0),
+            ext::make_shared<EuropeanExercise>(today + 92));
+        option.setPricingEngine(analytic);
+        BOOST_CHECK_THROW(option.NPV(), Error);
     }
 }
 

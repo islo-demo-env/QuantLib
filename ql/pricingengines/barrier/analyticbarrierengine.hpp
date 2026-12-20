@@ -38,6 +38,18 @@ namespace QuantLib {
     /*! The formulas are taken from "Option pricing formulas",
          E.G. Haug, McGraw-Hill, p.69 and following.
 
+        For knock-in options, delta is computed by bumping a private copy of
+        the process spot, keeping the term structures fixed. The relative bump
+        is 5e-5. Central differences require two extra valuations; within one
+        bump of the barrier, second-order one-sided differences point into the
+        untriggered domain (also at equality). All bumped spots are positive.
+        The caller's market data are never changed.
+
+        Delta is numerical and can be sensitive to cancellation and to payoff
+        or deterministic barrier-hitting kinks, where a derivative might not
+        exist. If distinct finite positive stencil spots cannot be formed,
+        the price remains available but delta is not provided.
+
         \ingroup barrierengines
 
         \test the correctness of the returned value is tested by
@@ -51,6 +63,7 @@ namespace QuantLib {
       private:
         ext::shared_ptr<GeneralizedBlackScholesProcess> process_;
         CumulativeNormalDistribution f_;
+        void calculateValue() const;
         // helper methods
         Real underlying() const;
         Real strike() const;
