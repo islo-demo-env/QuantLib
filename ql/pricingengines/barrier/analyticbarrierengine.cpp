@@ -23,6 +23,8 @@
 
 #include <ql/exercise.hpp>
 #include <ql/pricingengines/barrier/analyticbarrierengine.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -73,6 +75,48 @@ namespace QuantLib {
     }
 
     void AnalyticBarrierEngine::calculate() const {
+        calculateValue();
+        results_.delta = Null<Real>();
+        if (arguments_.barrierType != Barrier::DownIn &&
+            arguments_.barrierType != Barrier::UpIn)
+            return;
+
+        const Real spot = process_->x0();
+        Real h = spot * 5.0e-5;
+        if (!(h > 0.0) || !std::isfinite(h))
+            return;
+
+        const bool central = !triggered(spot-h) && !triggered(spot+h);
+        const Real direction = arguments_.barrierType == Barrier::DownIn ? 1.0 : -1.0;
+        if (!central && direction < 0.0)
+            h = std::min<Real>(h, spot/4.0);
+        const Real s1 = central ? Real(spot+h) : Real(spot+direction*h);
+        const Real s2 = central ? Real(spot-h) : Real(spot+direction*(2*h));
+        if (!(s1 > 0.0 && s2 > 0.0) || !std::isfinite(s1) || !std::isfinite(s2) ||
+            s1 == spot || s2 == spot || s1 == s2 || triggered(s1) || triggered(s2))
+            return;
+
+        // Only the private quote is bumped. In particular, do not cast or
+        // relink the caller's spot, which may be read-only or shared.
+        auto quote = ext::make_shared<SimpleQuote>(spot);
+        auto process = ext::make_shared<GeneralizedBlackScholesProcess>(
+            Handle<Quote>(quote), process_->dividendYield(), process_->riskFreeRate(),
+            process_->blackVolatility());
+        AnalyticBarrierEngine bumped(process);
+        bumped.arguments_ = arguments_;
+        auto price = [&](Real s) -> Real {
+            quote->setValue(s);
+            bumped.calculateValue();
+            return bumped.results_.value;
+        };
+        const Real p1 = price(s1), p2 = price(s2);
+        const Real delta = central ? Real((p1-p2)/(2*h)) :
+            Real(direction*(3*(p1-results_.value)-(p2-p1))/(2*h));
+        if (std::isfinite(delta))
+            results_.delta = delta;
+    }
+
+    void AnalyticBarrierEngine::calculateValue() const {
 
         ext::shared_ptr<PlainVanillaPayoff> payoff =
             ext::dynamic_pointer_cast<PlainVanillaPayoff>(arguments_.payoff);
